@@ -1,0 +1,102 @@
+{
+  "video_pid": 256,
+  "audio_pid": 257,
+  "volumes": {
+    "pes_interleaved.ts": {
+      "pes": [
+        {
+          "index": 1,
+          "start_offset": 188,
+          "product_bytes": 509,
+          "note": "PES header spans the first two video packets (3+6 bytes)"
+        },
+        {
+          "index": 2,
+          "start_offset": 2256,
+          "product_bytes": 309
+        },
+        {
+          "index": 3,
+          "start_offset": 3008,
+          "product_bytes": 109,
+          "note": "unclosed: no following start packet before the volume end"
+        }
+      ]
+    },
+    "pes_defects.ts": {
+      "pes": [
+        {
+          "index": 1,
+          "start_offset": 0,
+          "product_bytes": 284,
+          "sampling": "ok"
+        },
+        {
+          "index": 2,
+          "start_offset": 564,
+          "product_bytes": 234,
+          "sampling": "refused: bad_sync"
+        },
+        {
+          "index": 3,
+          "start_offset": 1128,
+          "product_bytes": 244,
+          "sampling": "refused: transport_error"
+        },
+        {
+          "index": 4,
+          "start_offset": 1692,
+          "product_bytes": 254,
+          "sampling": "refused: cc_gap"
+        },
+        {
+          "index": 5,
+          "start_offset": 2256,
+          "product_bytes": 274,
+          "sampling": "ok"
+        },
+        {
+          "index": 6,
+          "start_offset": 2820,
+          "product_bytes": 120,
+          "sampling": "refused: unclosed_pes"
+        }
+      ],
+      "defects": [
+        {
+          "code": "bad_sync",
+          "offset": 752,
+          "inside_pes": 2
+        },
+        {
+          "code": "transport_error",
+          "offset": 1316,
+          "inside_pes": 3
+        },
+        {
+          "code": "cc_gap",
+          "offset": 1880,
+          "inside_pes": 4
+        }
+      ]
+    },
+    "pes_unclosed.ts": {
+      "pes": [
+        {
+          "index": 1,
+          "start_offset": 0,
+          "product_bytes": 264,
+          "sampling": "ok"
+        },
+        {
+          "index": 2,
+          "start_offset": 564,
+          "product_bytes": 518,
+          "sampling": "refused: unclosed_pes"
+        }
+      ],
+      "volume_end_offset": 1316,
+      "unclosed_pes": 2
+    }
+  }
+}

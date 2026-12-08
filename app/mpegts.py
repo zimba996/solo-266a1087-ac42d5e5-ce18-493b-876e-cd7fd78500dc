@@ -134,7 +134,7 @@ def parse_header(packet: bytes) -> PacketHeader:
 
 
 def iter_packets(
-    fh: BinaryIO, chunk_size: int = PACKET_SIZE * 1024
+    fh: BinaryIO, chunk_size: int = PACKET_SIZE * 1024, base_offset: int = 0
 ) -> Iterator[tuple[int, bytes | bytearray]]:
     """
     Yield (absolute byte offset, 188-byte packet) pairs.
@@ -142,11 +142,16 @@ def iter_packets(
     A final partial block is yielded as a short packet with its real offset
     so the caller can report a truncated tail. Fixed chunk size keeps memory
     bounded; offsets are derived from a running read counter, not seek().
+
+    `base_offset` lets a caller seek to a 188-aligned position first and
+    still receive offsets relative to the start of the volume.
     """
     if chunk_size <= 0 or chunk_size % PACKET_SIZE != 0:
         raise MpegtsError("chunk_size must be a positive multiple of 188")
+    if base_offset < 0 or base_offset % PACKET_SIZE != 0:
+        raise MpegtsError("base_offset must be a non-negative multiple of 188")
 
-    position = 0
+    position = base_offset
     carry = b""
     while True:
         chunk = fh.read(chunk_size)
@@ -165,6 +170,59 @@ def iter_packets(
             carry = b""
     if carry:
         yield position, carry
+
+
+def adaptation_fault(hdr: PacketHeader) -> tuple[str, str] | None:
+    """
+    Structural check of the adaptation field control/length bytes.
+
+    Returns a (finding_code, detail) tuple for the first fault, or None when
+    the packet structure is legal. Shared by the whole-volume validator and
+    the PES sampler so both apply identical structure rules.
+    """
+    # adaptation_field_control == 0 is reserved for future use (ISO 13818-1)
+    if hdr.adaptation == 0:
+        return (
+            "reserved_adaptation_control",
+            "adaptation_field_control value 0 is reserved",
+        )
+    if hdr.adaptation in (2, 3):
+        assert hdr.adaptation_length is not None
+        max_len = PACKET_SIZE - 5  # bytes after the 4 header bytes + length byte
+        if hdr.adaptation_length > max_len:
+            return (
+                "bad_adaptation_length",
+                f"adaptation_field_length {hdr.adaptation_length} exceeds {max_len}",
+            )
+        if hdr.adaptation == 2 and hdr.adaptation_length != max_len:
+            # adaptation-only packets must consume the whole remaining 183 bytes
+            return (
+                "bad_adaptation_length",
+                "adaptation-only packet (AFC=10) must use adaptation_field_length=183, "
+                f"got {hdr.adaptation_length}",
+            )
+        if hdr.adaptation == 3 and hdr.adaptation_length == max_len:
+            # AFC=11 promises a payload, but length 183 leaves room for none
+            return (
+                "bad_adaptation_length",
+                "payload+adaptation packet (AFC=11) leaves no room for payload "
+                "(adaptation_field_length=183)",
+            )
+    return None
+
+
+def payload_bounds(hdr: PacketHeader) -> tuple[int, int] | None:
+    """
+    Byte range (start, end) of the payload inside one packet, or None when
+    the packet carries no payload. Assumes the structure is legal (run
+    adaptation_fault first); AFC=3 keeps at least one payload byte.
+    """
+    if hdr.adaptation == 1:
+        return (4, PACKET_SIZE)
+    if hdr.adaptation == 3:
+        assert hdr.adaptation_length is not None
+        return (5 + hdr.adaptation_length, PACKET_SIZE)
+    return None
 
 
 def validate_volume(
@@ -212,44 +270,10 @@ def validate_volume(
             )
             continue
 
-        # adaptation_field_control == 0 is reserved for future use (ISO 13818-1)
-        if hdr.adaptation == 0:
-            add(
-                "reserved_adaptation_control",
-                offset,
-                hdr.pid,
-                "adaptation_field_control value 0 is reserved",
-            )
-
-        # adaptation field length sanity; payload occupies the remaining bytes
-        if hdr.adaptation in (2, 3):
-            assert hdr.adaptation_length is not None
-            max_len = PACKET_SIZE - 5  # bytes after the 4 header bytes + length byte
-            if hdr.adaptation_length > max_len:
-                add(
-                    "bad_adaptation_length",
-                    offset,
-                    hdr.pid,
-                    f"adaptation_field_length {hdr.adaptation_length} exceeds {max_len}",
-                )
-            elif hdr.adaptation == 2 and hdr.adaptation_length != max_len:
-                # adaptation-only packets must consume the whole remaining 183 bytes
-                add(
-                    "bad_adaptation_length",
-                    offset,
-                    hdr.pid,
-                    "adaptation-only packet (AFC=10) must use adaptation_field_length=183, "
-                    f"got {hdr.adaptation_length}",
-                )
-            elif hdr.adaptation == 3 and hdr.adaptation_length == max_len:
-                # AFC=11 promises a payload, but length 183 leaves room for none
-                add(
-                    "bad_adaptation_length",
-                    offset,
-                    hdr.pid,
-                    "payload+adaptation packet (AFC=11) leaves no room for payload "
-                    "(adaptation_field_length=183)",
-                )
+        # adaptation field control/length structure (shared rules)
+        fault = adaptation_fault(hdr)
+        if fault is not None:
+            add(fault[0], offset, hdr.pid, fault[1])
 
         if hdr.discontinuity:
             add(

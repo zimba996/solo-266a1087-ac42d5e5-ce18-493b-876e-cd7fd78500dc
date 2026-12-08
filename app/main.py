@@ -1,15 +1,19 @@
 """
 FastAPI service: pick two MPEG-TS volumes from a local read-only directory,
 validate them, and (only when both pass) join them with per-PID continuity
-counter continuation.
+counter continuation. Also offers PES sampling: extract one zero-length-field
+video PES from a single volume, gated by a range validation scan.
 
 Endpoints
-  GET  /                         health
-  GET  /volumes                  list selectable .ts files in the source dir
-  POST /check                    validate two volumes, report seams; no download
-  POST /join                     validate then create a join job (no bytes yet)
-  GET  /jobs/{job_id}            job status and recorded byte metrics
-  GET  /jobs/{job_id}/download   stream the joined product (runs the join)
+  GET  /                            health
+  GET  /volumes                     list selectable .ts files in the source dir
+  POST /check                       validate two volumes, report seams; no download
+  POST /join                        validate then create a join job (no bytes yet)
+  GET  /jobs/{job_id}               job status and recorded byte metrics
+  GET  /jobs/{job_id}/download      stream the joined product (runs the join)
+  POST /samples                     validate a PES range, create a sample job
+  GET  /samples/{job_id}            sample job status and recorded byte metrics
+  GET  /samples/{job_id}/download   stream the PES product (re-validates first)
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -34,6 +38,7 @@ from .mpegts import (
     join_volumes,
     validate_volume,
 )
+from .pes import PesScanReport, batched, extract_pes, scan_pes
 from .scratch import ScratchLimitExceeded, ScratchSpool
 
 
@@ -51,10 +56,11 @@ class Settings(BaseSettings):
 settings = Settings()
 app = FastAPI(
     title="MPEG-TS two-volume validator/joiner",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "归档双卷 MPEG-TS 校验与接合服务：只接受 188 字节包，按 PID 做回绕连续计数，"
-        "两卷均通过校验后才允许下载接合成品。"
+        "两卷均通过校验后才允许下载接合成品。另提供视频 PES 取样：凭卷名、视频 PID "
+        "与首包原卷字节偏移提取长度字段为 0 的 PES，通过区间校验才可下载。"
     ),
 )
 
@@ -95,27 +101,70 @@ class Job:
         }
 
 
-class JobRegistry:
+@dataclass
+class SampleJob:
+    """One validated PES sampling task (a single video PES from one volume)."""
+
+    id: str
+    volume: str
+    pid: int
+    offset: int                 # original volume byte offset of the first packet
+    scratch_limit: int
+    status: str = "ready"       # ready -> running -> completed / failed
+    detail: str = ""
+    end_offset: int = 0         # boundary packet offset (product stops before it)
+    size_bytes: int = 0         # product PES bytes (header + payload)
+    stream_id: int | None = None
+    packet_count: int = 0       # packets in the validated range, boundary included
+    source_bytes_read: int = 0
+    scratch_peak_bytes: int = 0
+    scratch_total_bytes: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.id,
+            "status": self.status,
+            "detail": self.detail,
+            "volume": self.volume,
+            "pid": self.pid,
+            "offset": self.offset,
+            "end_offset": self.end_offset,
+            "stream_id": self.stream_id,
+            "scratch_limit": self.scratch_limit,
+            "size_bytes": self.size_bytes,
+            "packet_count": self.packet_count,
+            "source_bytes_read": self.source_bytes_read,
+            "scratch_peak_bytes": self.scratch_peak_bytes,
+            "scratch_total_bytes": self.scratch_total_bytes,
+            "download_url": f"/samples/{self.id}/download",
+        }
+
+
+T = TypeVar("T")
+
+
+class JobRegistry(Generic[T]):
     def __init__(self, max_jobs: int) -> None:
         self._lock = threading.Lock()
-        self._jobs: dict[str, Job] = {}
+        self._jobs: dict[str, T] = {}
         self._order: deque[str] = deque()
         self._max = max_jobs
 
-    def add(self, job: Job) -> None:
+    def add(self, job: T) -> None:
         with self._lock:
-            self._jobs[job.id] = job
-            self._order.append(job.id)
+            self._jobs[job.id] = job  # type: ignore[attr-defined]
+            self._order.append(job.id)  # type: ignore[attr-defined]
             while len(self._order) > self._max:
                 oldest = self._order.popleft()
                 self._jobs.pop(oldest, None)
 
-    def get(self, job_id: str) -> Job | None:
+    def get(self, job_id: str) -> T | None:
         with self._lock:
             return self._jobs.get(job_id)
 
 
-registry = JobRegistry(settings.job_history)
+registry: JobRegistry[Job] = JobRegistry(settings.job_history)
+sample_registry: JobRegistry[SampleJob] = JobRegistry(settings.job_history)
 
 
 # --------------------------------------------------------------------------- #
@@ -131,6 +180,21 @@ class JoinRequest(VolumePair):
         0,
         ge=0,
         description="额外暂存字节上限；0 表示不使用暂存文件，纯流式接合",
+    )
+
+
+class SampleRequest(BaseModel):
+    volume: str = Field(..., description="卷文件名（只读源目录内）")
+    pid: int = Field(..., ge=0, le=0x1FFF, description="视频 PID（十进制，0..8191）")
+    offset: int = Field(
+        ...,
+        ge=0,
+        description="该 PES 首包在原卷中的字节偏移（188 的整数倍）",
+    )
+    scratch_limit: int = Field(
+        0,
+        ge=0,
+        description="额外暂存字节上限；0 表示不使用暂存文件，纯流式取样",
     )
 
 
@@ -329,6 +393,139 @@ def download(job_id: str) -> StreamingResponse:
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Length": str(job.size_bytes),
+            "X-Job-Id": job.id,
+            "X-Source-Bytes-Read": str(job.source_bytes_read),
+        },
+    )
+
+
+# --------------------------------------------------------------------------- #
+# PES sampling: extract one zero-length-field video PES from one volume
+# --------------------------------------------------------------------------- #
+def _run_sample_scan(volume: str, pid: int, offset: int) -> PesScanReport:
+    """Resolve the volume and scan the requested PES range (validation pass)."""
+    path = _resolve_source(volume)
+    chunk_size = PACKET_SIZE * settings.chunk_packets
+    with open(path, "rb") as fh:
+        return scan_pes(fh, volume, pid, offset, chunk_size)
+
+
+@app.post("/samples")
+def create_sample(req: SampleRequest) -> dict:
+    if req.offset % PACKET_SIZE != 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"offset 必须是 {PACKET_SIZE} 的整数倍（188 字节包的起始位置）",
+        )
+
+    scan = _run_sample_scan(req.volume, req.pid, req.offset)
+    if not scan.ok:
+        # 区间校验未通过：拒绝建立下载任务，回带出错包的原卷偏移
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "取样校验未通过，拒绝取样/下载",
+                "scan": scan.as_dict(),
+            },
+        )
+    assert scan.end_offset is not None
+
+    job = SampleJob(
+        id=uuid.uuid4().hex,
+        volume=req.volume,
+        pid=req.pid,
+        offset=req.offset,
+        scratch_limit=req.scratch_limit,
+        end_offset=scan.end_offset,
+        size_bytes=scan.product_bytes,
+        stream_id=scan.stream_id,
+        packet_count=scan.packet_count,
+    )
+    sample_registry.add(job)
+    return job.as_dict()
+
+
+@app.get("/samples/{job_id}")
+def sample_status(job_id: str) -> dict:
+    job = sample_registry.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="取样任务不存在")
+    return job.as_dict()
+
+
+@app.get("/samples/{job_id}/download")
+def download_sample(job_id: str) -> StreamingResponse:
+    job = sample_registry.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="取样任务不存在")
+    if job.status in ("running", "failed"):
+        raise HTTPException(status_code=409, detail=f"任务当前状态: {job.status}")
+
+    path = _resolve_source(job.volume)
+    chunk_size = PACKET_SIZE * settings.chunk_packets
+    batch_size = chunk_size
+    if job.scratch_limit > 0:
+        # keep every staged block within the configured budget
+        batch_size = min(batch_size, job.scratch_limit)
+
+    # Re-validate the range before any response header is sent, so a volume
+    # that changed since task creation surfaces as a normal 409 instead of
+    # a half-streamed file.
+    fh = open(path, "rb")
+    try:
+        scan = scan_pes(fh, job.volume, job.pid, job.offset, chunk_size)
+        if not scan.ok:
+            job.status = "failed"
+            job.detail = "下载前复检未通过"
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "下载前复检未通过，拒绝取样",
+                    "scan": scan.as_dict(),
+                },
+            )
+        assert scan.end_offset is not None
+        end_offset = scan.end_offset
+        # bytes examined = validation scan + extraction pass over [start, end)
+        job.source_bytes_read = scan.bytes_read + (end_offset - job.offset)
+    except BaseException:
+        fh.close()
+        raise
+
+    job.status = "running"
+    job.detail = ""
+    job.scratch_peak_bytes = 0
+    job.scratch_total_bytes = 0
+
+    def generator():
+        spool = ScratchSpool(settings.scratch_dir, job.scratch_limit)
+        try:
+            stream = extract_pes(fh, job.pid, job.offset, end_offset, chunk_size)
+            for block in batched(stream, batch_size):
+                for out in spool.stage(block):
+                    yield out
+            for out in spool.remaining():
+                yield out
+        except (MpegtsError, ScratchLimitExceeded, OSError) as exc:
+            job.status = "failed"
+            job.detail = str(exc)
+            return  # headers already sent; failure is recorded on the job record
+        finally:
+            spool.close()
+            fh.close()
+            if job.status != "failed":
+                job.status = "completed"
+                job.detail = "取样完成"
+            job.scratch_peak_bytes = spool.peak_bytes
+            job.scratch_total_bytes = spool.total_bytes
+
+    filename = f"pes--{job.volume}--pid{job.pid:04x}--{job.offset}.pes"
+    return StreamingResponse(
+        generator(),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(scan.product_bytes),
             "X-Job-Id": job.id,
             "X-Source-Bytes-Read": str(job.source_bytes_read),
         },
