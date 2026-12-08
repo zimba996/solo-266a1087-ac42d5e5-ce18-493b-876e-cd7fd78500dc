@@ -1,0 +1,18 @@
+services:
+  ts-joiner:
+    build: .
+    image: mpegts-joiner:1.0.0
+    ports:
+      - "8000:8000"
+    environment:
+      # 额外暂存的默认上限为 0：默认纯流式，不产生暂存文件。
+      # 运行期仍可在 POST /join 的 scratch_limit 中逐任务设置。
+      TS_SOURCE_DIR: /data/source
+      TS_SCRATCH_DIR: /data/scratch
+      TS_CHUNK_PACKETS: "1024"
+    volumes:
+      # 本地只读目录，服务内不可写
+      - ./samples:/data/source:ro
+      # 额外暂存目录（scratch_limit=0 时不会写入任何文件）
+      - ./scratch:/data/scratch
+    restart: unless-stopped

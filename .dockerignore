@@ -1,0 +1,9 @@
+.git
+.pytest_cache
+**/__pycache__
+tests
+scripts
+scratch
+*.md
+.gitignore
+.dockerignore
